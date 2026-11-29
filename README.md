@@ -6,6 +6,7 @@ Write-ups from building this, in [`notes/`](notes/).
 
 | Topic | What it covers |
 |---|---|
+| [Distributed Training](notes/distributed_training.md) | Training memory footprint (params, grads, optimizer states, mixed precision), activation recomputation and gradient checkpointing, HFU vs MFU, data parallelism (overlapped and bucketed AllReduce, gradient accumulation), ring AllReduce, why DP throughput drops at scale, ZeRO-1/2/3 (FSDP), and collectives. |
 | [KV Cache](notes/kv_cache.md) | Worked example of KV Cache in use and proof, prefill vs decode, GPU efficiency, the memory bottleneck (GPT-3 per-request cost) and ways to shrink it. |
 | [Attention: misconceptions](notes/attention.md) | Q/K/V projection happens *before* the split into heads (the modeling reason and the hardware reason), why the output projection mixes heads, and which triangle the causal mask zeroes out. |
 | [PEFT](notes/PEFT.md) | LoRA, LoRA-FA, VeRA, Delta-LoRA, LoRA+, plus follow-ups: why not factor every matrix, what the FFN actually does, how LoRA relates to distillation. |
