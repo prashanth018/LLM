@@ -49,7 +49,7 @@ In practice, we tend to maximize the data-parallel size (number of instances) ov
 #### Example
 Let's say we want to train a recent model with a gbs of 4M tokens and a sequence length of 4k. Our batch size will thus be 1,024 samples (we pick the closest power of 2). Let's assume we observe that a single GPU can only fit mbs=2 in memory, and we have 128 GPUs available for training. This means with 4 gradient accumulation steps, we'll achieve our goal of 1,024 samples or 4M tokens per training step. Now, what if we suddenly have 512 GPUs available? We can achieve the same gbs by keeping mbs=2 and setting the number of gradient accumulation steps to 1, which will result in faster training!
 
-### Intuition behind Allreduce/Allgather mechanism
+### Intuition behind AllReduce Mechanism
 Intuition behind why Allreduce uses a ring mechanism with 2*(N-1) hops. Imagine below case to start with:
 - GPU 0 starts with: [10, 20, 30]
 - GPU 1 starts with: [ 1,  2,  3]
@@ -57,7 +57,7 @@ Intuition behind why Allreduce uses a ring mechanism with 2*(N-1) hops. Imagine 
 
 #### How it works
 - Each worker splits its data tensor into N equal chunks (assuming there are N GPUs) and communicates only with its left and right neighbors, running two sequential phases of N - 1 steps.
-- Phase 1 (Scatter-Gather i.e., Share-Reduce): Lasts N-1 hops (2 in this case).
+- Phase 1 (ReduceScatter i.e., Reduce-Share): Lasts N-1 hops (2 in this case).
     - Hop 1:
         - GPU 0 sends 10 → GPU 1, which immediately adds 1 + 10 = 11
         - GPU 1 sends 2 → GPU 2, which immediately adds 5 + 2 = 7
@@ -68,6 +68,10 @@ Intuition behind why Allreduce uses a ring mechanism with 2*(N-1) hops. Imagine 
         - GPU 0 sends 36 → GPU 1, which immediately adds 3 + 36 = 39 (Chunk 2 done!)
 - Phase 2 (All-Gather i.e., Share only): Lasts N-1 hops (2 in this case). Each GPU sends its S/N sized completed chunk to the GPU on its right.
     - In N-1 hops, all GPUs will have all the shards.
+
+Latency:
+- Phase 1: 1S bandwidth usage per GPU
+- Phase 2: 1S bandwidth usage per GPU
 
 Note: Why not just broadcast in phase 2? Broadcasting S/N sized chunk from 1 GPU to all the GPUs at once will choke the switches. Mind you, all the other GPUs would also be trying to simultaneously broadcast at the same time. There is an optimal algorithm though that uses Tree/doubling algorithm (refer Rabenseifner's algorithm for more details). 
 
@@ -87,14 +91,78 @@ Therefore, pure DP computes pretty fast and spends much of its time waiting for 
 #### Downsides of pure DP
 As you can see, DP needs the full model params loaded into the memory. 
 - A 70B param model would need 140GB just to load the params let alone inferencing/training. That's way more than 1 H100 can handle.
-- We can also see the DP's throughput drop upon scaling. 
+- We can also see the DP's throughput drop upon scaling.
 
+### ZeRO
+
+Zero Redundancy Optimizer. Basically, partition optimizer state, gradient, parameter. If there are N GPUs, then each GPU will only store 1/N of the tensors in the specific GPU's memory.
+
+#### Why?
+In pure DP, once we sync the gradients, each GPU still runs its own redundant optim.step(). Optim.step() updates the params. Important thing here is, these are the same params across all the GPUs updated based on the same gradients and the same moment 1, moment 2 optimizer params resulting in same updates. Essentially, N times of redundant compute. Instead, why not shard the weights, optim state, gradients across each GPU and let each GPU update its own shard and only gather before forward pass for each layer? 
+
+Note: Activations can't be sharded. Activations depend on the input sequence and is different for each microbatch. There activations need to be accommodated on the specific GPU instance.
+
+![alt text](image-5.png)
+
+#### Optim.step() Refresher
+Maintains moment 1 & moment 2 for each parameter which tracks the historic velocity and acceleration of gradient updates. Takes gradients for all the params and computes its own "right gradient", scales it with learning rate and updates the weights.
+
+### ZeRO-1
+
+![alt text](<Screenshot 2026-11-28 at 11.44.03 PM.png>)
+
+#### Steps
+- GPU starts with full model params loaded in the memory.
+- Execute Forward Pass
+- Execute Backward Pass. This should compute the gradients for all the params.
+- Execute Reduce-Scatter the ***gradients***. This should gather the weights for the specific shard that the specific GPU cares about. Same with all the GPUs. Latency 1S per GPU.
+- Run Optim.step(). Only updates 1/Nth of the params.
+- AllGather the ***param weights*** before running the next Forward pass.
+
+#### Observations
+2 key observations here:
+- This is very similar to Vanilla DP. As we noted below, AllReduce is ReduceScatter + AllGather underneath. So effectively, we are running the optimizer step before AllGather.
+- Optim.step() runs N times faster.
+- Bandwidth usage of ZeRO-1 is same as Bucket DP.
+
+#### Gantt
+![alt text](<Screenshot 2026-11-29 at 12.27.07 AM.png>)
+From GPU utilization perspective, ZeRO-1 is worse than (I actually think its same?) Bucket DP because of AllGather wait time.
+
+### ZeRO-2
+
+![alt text](<Screenshot 2026-11-29 at 12.39.16 AM.png>)
+Same as as ZeRO-1. Only difference is that we run reduce-scatter on the fly, layer-by-layer (or bucket-by-bucket) during the backward pass and the instant a layer's gradients are scattered, each GPU immediately frees the memory for all slices belonging to other GPUs. You can see that the gradients in the memory after reduce-scatter don't exist for non-shards.
+
+### ZeRO-3 (FSDP)
+Idea is to shard the model params as well. FSDP is similar to ZeRO-2 in every other regard except that, as we perform the forward pass and sequentially go through the layers, we retrieve the necessary parameters on demand and immediately flush them from memory when we don't need them anymore. The backward pass works the same way, just inverted in flow. This happens every layer.
+
+#### Forward Pass
+![alt text](<Screenshot 2026-11-29 at 1.12.43 AM.png>)
+- We do an AllGather of the model weights
+- Do the feed forward and flush the non-shard weights.
+
+#### Backward Pass
+![alt text](image-6.png)
+- Given that we have flushed the model weights, we'd have to do an AllGather again to compute the gradients.
+- We flush the model weights. We run backward pass.
+- We ReduceScatter the gradients and flush the non-shard gradients from the memory.
+
+#### Observations
+- We'd need 2 AllGathers per layer, i.e., 2 * num_layers - 1 AllGather operations per training step.
+- Total communication cost of 3Ψ, compared to 2Ψ for ZeRO-2.
+- Optimization: We prefetch the next layer's model params while running current layer's feed forward. Similarly, we prefetch previous layer's model params while running current layer's backward step.
+- At scale, We see  similar latency issues in FSDP as that of DP. ***As a rule of thumb, DP shouldn’t exceed 512***.
+- The final memory footprint per GPU = (16*numel)/N_d. Where N_d is the total number of instances. So theoritically, we can drive down memory usage indefinitely at the cost of throughput.
+
+***Now, what if the layer activations are too large to fit on a GPU? (for example, a 300B model with higher batch size and longer sequence length).***
 
 ### Collectives
-- Allgather: gather all shards before operation
-- Allreduce sum: sum all the tensors before the operation
-- Allreduce avg: avg all the tensors before the operation
-- ReduceScatter:??
+- AllGather: Gather all shards before operation
+- ReduceScatter sum: Fetches all the values from all the instances for the shard it cares about, while also scatters the values of the shards to specific instances that care about.
+- AllReduce: Underneath is a ReduceScatter + AllGather
+    - sum: Sum all the tensors before the operation
+    - avg: Avg all the tensors before the operation
 
 All 3 use the ring mechanism.
 
