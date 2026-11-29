@@ -22,9 +22,9 @@ Source: [Nanotron Ultra Scale](https://huggingface.co/spaces/nanotron/ultrascale
     - m_optim = `(4 + 4) * N` (optim needs moment 1 and moment 2)
 Note on why Mixed precision: a weight update is `lr × grad`, which is tiny, something like 0.0001. So, we multiply the learning rate with the master grad copy and then cast that to bf16 to update the weights. Note that mixed precision training saves nothing over full precision training but the inference and training are 2x faster. 
 - There is a complex formula for memory requirement for activation weights. Not including it here. In short, memory footprint scales linearly with batch size and scales quadratically with seq length. This means the activation memory is the part that will blow up when we increase our batch size or train with longer sequences.
-- For Llama models, increasing context length with batch size = 1 blows up activation weights quadratically. For large numbers of input tokens (i.e., large batch sizes/sequences), activations become by far the largest memory burden. ![alt text](image.png)
+- For Llama models, increasing context length with batch size = 1 blows up activation weights quadratically. For large numbers of input tokens (i.e., large batch sizes/sequences), activations become by far the largest memory burden. ![alt text](media/llama3-activation-memory-vs-seq-len.png)
 - Activation Recomputation: Say, we have `Y = X * W` and we need to compute gradient to update `W`. We could either store `X` or we could recompute `X`. In Transformers, paper figured that discarding MHA internals and recomputing it saves 70% memory with only 2.7% extra compute cost with everything else (FFN, layer norms etc.,) intact in the memory!! This is called "selective approach".
-- Gradient checkpointing: Save activations (`X`s) at the start of the block and drop everything else inside the blocks from memory. When the backward pass reaches layer 11, rerun the forward pass for that one block from its saved input, get X, compute the gradients, and free that memory. Then move on to layer 10. Below figure describes it the best. 'Checkpoint' in the sense, we recompute from the nearest checkpoint.. in this case, the start of block 11 is the nearest checkpoint. ![alt text](image-1.png)
+- Gradient checkpointing: Save activations (`X`s) at the start of the block and drop everything else inside the blocks from memory. When the backward pass reaches layer 11, rerun the forward pass for that one block from its saved input, get X, compute the gradients, and free that memory. Then move on to layer 10. Below figure describes it the best. 'Checkpoint' in the sense, we recompute from the nearest checkpoint.. in this case, the start of block 11 is the nearest checkpoint. ![alt text](media/gradient-checkpointing.png)
 - HFU >= MFU. MFU is the bareminimum computation needed to execute forward + backward pass successfully. HFU is MFU + computation needed to recompute the attention matrices (or any other intermediary matrices disposed). If we have small GPUs for the model we are training then expect HFU to be considerably higher than MFU. As GPUs tend to accommodate intermediary matrices, HFU will tend to -> MFU.
 
 General theme from here on: 
@@ -35,11 +35,11 @@ General theme from here on:
 In DP, each GPU gets its own copy of model. A node contains 8 GPUs. Inter-node communication is pretty fast. They are connected with interconnects. Generally, each GPU runs a micro-batch. 1 batch can be of size 16. A micro-batch can be of size 2 and a batch could be spread across a node. This enables faster training of the batch.
 Approach:
 - Naive DP: Do a forward. Then do a full backward. Full backward populates the gradients. Then send the gradients across to other GPUs like in the below Gantt chart. This operation is called allreduce. It sends its copy and gathers the copies from other instances and averages it based on the world size. Then runs and optimizer and loop goes on. This is clearly inefficient. Why wait for backward of all the layers to be completed? 
-![alt text](image-3.png)
+![alt text](media/dp-naive-allreduce-gantt.png)
 - Overlap gradient sync with backward pass: After we are done with computing the layer 2's gradients and while we are yet to complete the computation of layer 1 and 0's gradient, we work on allreduce for layer 2. We get the weights from all the GPUs in the node. Once we get the last set of weights the GPU will update the gradients. Also, the hooks are triggered immediately. These hooks are per parameter and they don't wait for the layer's computation to complete.   
-![alt text](<Screenshot 2026-11-28 at 2.39.13 AM.png>)
+![alt text](media/dp-overlap-allreduce-per-param-gantt.png)
 - Bucketing: It is often inefficient to hook the reduce to each parameter (kinda streaming the gradients). This is because we want to use the tensor core for huge matmuls to maximize the efficiency. Therefore we wait until the gradients to be scattered are bucketed, and once filled, we dispatch them to leverage the tensor core.
-![alt text](image-4.png)
+![alt text](media/dp-bucketed-allreduce-gantt.png)
 - Using Gradient Accumulation: Imagine a batch of 16 and a minibatch of 2. If we ran the above bucket logic on a node of 4 GPUs, we'd basically be keeping the interconnect lines busy after each forward/backward pass.. btw, in this case you'd need 8 GPUs to retain `gbs=16`. Instead, we could gradient accumulate 2 passes for each GPU (i.e., 2 microbatches) and then trigger an allreduce at the start of 2nd pass. This essentially means, `bs = gbs = mbs * grad_acc_steps * dp`. `dp` is the total number of instances with copy.
 
 Given a targeted global batch size, we can thus trade gradient accumulation steps for data-parallel processes to speed up training.
@@ -77,7 +77,7 @@ Note: Why not just broadcast in phase 2? Broadcasting S/N sized chunk from 1 GPU
 
 #### Latency 
 Now that we understand the mechanism, below is the graph of throughput scaling with DP. Why is the throughput falling as we scale?
-![alt text](image-2.png)
+![alt text](media/dp-throughput-memory-scaling.png)
 
 Key facts to recollect:
 - A Node generally contains 8 GPUs.
@@ -102,14 +102,14 @@ In pure DP, once we sync the gradients, each GPU still runs its own redundant op
 
 Note: Activations can't be sharded. Activations depend on the input sequence and is different for each microbatch. There activations need to be accommodated on the specific GPU instance.
 
-![alt text](image-5.png)
+![alt text](media/zero-memory-partitioning.png)
 
 #### Optim.step() Refresher
 Maintains moment 1 & moment 2 for each parameter which tracks the historic velocity and acceleration of gradient updates. Takes gradients for all the params and computes its own "right gradient", scales it with learning rate and updates the weights.
 
 ### ZeRO-1
 
-![alt text](<Screenshot 2026-11-28 at 11.44.03 PM.png>)
+![alt text](media/zero1-dataflow.png)
 
 #### Steps
 - GPU starts with full model params loaded in the memory.
@@ -126,24 +126,24 @@ Maintains moment 1 & moment 2 for each parameter which tracks the historic veloc
 - Bandwidth usage of ZeRO-1 is same as Bucket DP.
 
 #### Gantt
-![alt text](<Screenshot 2026-11-29 at 12.27.07 AM.png>)
+![alt text](media/zero1-gantt.png)
 From GPU utilization perspective, ZeRO-1 is worse than (I actually think its same?) Bucket DP because of AllGather wait time.
 
 ### ZeRO-2
 
-![alt text](<Screenshot 2026-11-29 at 12.39.16 AM.png>)
+![alt text](media/zero2-dataflow.png)
 Same as as ZeRO-1. Only difference is that we run reduce-scatter on the fly, layer-by-layer (or bucket-by-bucket) during the backward pass and the instant a layer's gradients are scattered, each GPU immediately frees the memory for all slices belonging to other GPUs. You can see that the gradients in the memory after reduce-scatter don't exist for non-shards.
 
 ### ZeRO-3 (FSDP)
 Idea is to shard the model params as well. FSDP is similar to ZeRO-2 in every other regard except that, as we perform the forward pass and sequentially go through the layers, we retrieve the necessary parameters on demand and immediately flush them from memory when we don't need them anymore. The backward pass works the same way, just inverted in flow. This happens every layer.
 
 #### Forward Pass
-![alt text](<Screenshot 2026-11-29 at 1.12.43 AM.png>)
+![alt text](media/zero3-forward-pass.png)
 - We do an AllGather of the model weights
 - Do the feed forward and flush the non-shard weights.
 
 #### Backward Pass
-![alt text](image-6.png)
+![alt text](media/zero3-backward-pass.png)
 - Given that we have flushed the model weights, we'd have to do an AllGather again to compute the gradients.
 - We flush the model weights. We run backward pass.
 - We ReduceScatter the gradients and flush the non-shard gradients from the memory.
