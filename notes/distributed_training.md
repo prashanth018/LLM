@@ -27,5 +27,80 @@ Note on why Mixed precision: a weight update is `lr × grad`, which is tiny, som
 - Gradient checkpointing: Save activations (`X`s) at the start of the block and drop everything else inside the blocks from memory. When the backward pass reaches layer 11, rerun the forward pass for that one block from its saved input, get X, compute the gradients, and free that memory. Then move on to layer 10. Below figure describes it the best. 'Checkpoint' in the sense, we recompute from the nearest checkpoint.. in this case, the start of block 11 is the nearest checkpoint. ![alt text](image-1.png)
 - HFU >= MFU. MFU is the bareminimum computation needed to execute forward + backward pass successfully. HFU is MFU + computation needed to recompute the attention matrices (or any other intermediary matrices disposed). If we have small GPUs for the model we are training then expect HFU to be considerably higher than MFU. As GPUs tend to accommodate intermediary matrices, HFU will tend to -> MFU.
 
+General theme from here on: 
+- We improve GPU utilization if we overlap the CPU usage with HBM wait time.
+- Aim to have Tensor core used more than CUDA core i.e., bucket the matrices to max out per GPU Tensor core utilization before calling collective.  
+
+### Data Parallelism
+In DP, each GPU gets its own copy of model. A node contains 8 GPUs. Inter-node communication is pretty fast. They are connected with interconnects. Generally, each GPU runs a micro-batch. 1 batch can be of size 16. A micro-batch can be of size 2 and a batch could be spread across a node. This enables faster training of the batch.
+Approach:
+- Naive DP: Do a forward. Then do a full backward. Full backward populates the gradients. Then send the gradients across to other GPUs like in the below Gantt chart. This operation is called allreduce. It sends its copy and gathers the copies from other instances and averages it based on the world size. Then runs and optimizer and loop goes on. This is clearly inefficient. Why wait for backward of all the layers to be completed? 
+![alt text](image-3.png)
+- Overlap gradient sync with backward pass: After we are done with computing the layer 2's gradients and while we are yet to complete the computation of layer 1 and 0's gradient, we work on allreduce for layer 2. We get the weights from all the GPUs in the node. Once we get the last set of weights the GPU will update the gradients. Also, the hooks are triggered immediately. These hooks are per parameter and they don't wait for the layer's computation to complete.   
+![alt text](<Screenshot 2026-11-28 at 2.39.13 AM.png>)
+- Bucketing: It is often inefficient to hook the reduce to each parameter (kinda streaming the gradients). This is because we want to use the tensor core for huge matmuls to maximize the efficiency. Therefore we wait until the gradients to be scattered are bucketed, and once filled, we dispatch them to leverage the tensor core.
+![alt text](image-4.png)
+- Using Gradient Accumulation: Imagine a batch of 16 and a minibatch of 2. If we ran the above bucket logic on a node of 4 GPUs, we'd basically be keeping the interconnect lines busy after each forward/backward pass.. btw, in this case you'd need 8 GPUs to retain `gbs=16`. Instead, we could gradient accumulate 2 passes for each GPU (i.e., 2 microbatches) and then trigger an allreduce at the start of 2nd pass. This essentially means, `bs = gbs = mbs * grad_acc_steps * dp`. `dp` is the total number of instances with copy.
+
+Given a targeted global batch size, we can thus trade gradient accumulation steps for data-parallel processes to speed up training.
+
+In practice, we tend to maximize the data-parallel size (number of instances) over gradient accumulation as much as possible since data parallelism is inherently parallel, unlike the sequential nature of gradient accumulation. Gradient accumulation is then added on top of data parallelism to achieve the target global batch size, when scaling data parallelism alone is not sufficient before you run out of GPUs.
+
+#### Example
+Let's say we want to train a recent model with a gbs of 4M tokens and a sequence length of 4k. Our batch size will thus be 1,024 samples (we pick the closest power of 2). Let's assume we observe that a single GPU can only fit mbs=2 in memory, and we have 128 GPUs available for training. This means with 4 gradient accumulation steps, we'll achieve our goal of 1,024 samples or 4M tokens per training step. Now, what if we suddenly have 512 GPUs available? We can achieve the same gbs by keeping mbs=2 and setting the number of gradient accumulation steps to 1, which will result in faster training!
+
+### Intuition behind Allreduce/Allgather mechanism
+Intuition behind why Allreduce uses a ring mechanism with 2*(N-1) hops. Imagine below case to start with:
+- GPU 0 starts with: [10, 20, 30]
+- GPU 1 starts with: [ 1,  2,  3]
+- GPU 2 starts with: [ 4,  5,  6]
+
+#### How it works
+- Each worker splits its data tensor into N equal chunks (assuming there are N GPUs) and communicates only with its left and right neighbors, running two sequential phases of N - 1 steps.
+- Phase 1 (Scatter-Gather i.e., Share-Reduce): Lasts N-1 hops (2 in this case).
+    - Hop 1:
+        - GPU 0 sends 10 → GPU 1, which immediately adds 1 + 10 = 11
+        - GPU 1 sends 2 → GPU 2, which immediately adds 5 + 2 = 7
+        - GPU 2 sends 6 → GPU 0, which immediately adds 30 + 6 = 36
+    - Hop 2:
+        - GPU 1 sends 11 → GPU 2, which immediately adds 4 + 11 = 15 (Chunk 0 done!)
+        - GPU 2 sends 7 → GPU 0, which immediately adds 20 + 7 = 27 (Chunk 1 done!)
+        - GPU 0 sends 36 → GPU 1, which immediately adds 3 + 36 = 39 (Chunk 2 done!)
+- Phase 2 (All-Gather i.e., Share only): Lasts N-1 hops (2 in this case). Each GPU sends its S/N sized completed chunk to the GPU on its right.
+    - In N-1 hops, all GPUs will have all the shards.
+
+Note: Why not just broadcast in phase 2? Broadcasting S/N sized chunk from 1 GPU to all the GPUs at once will choke the switches. Mind you, all the other GPUs would also be trying to simultaneously broadcast at the same time. There is an optimal algorithm though that uses Tree/doubling algorithm (refer Rabenseifner's algorithm for more details). 
+
+#### Latency 
+Now that we understand the mechanism, below is the graph of throughput scaling with DP. Why is the throughput falling as we scale?
+![alt text](image-2.png)
+
+Key facts to recollect:
+- A Node generally contains 8 GPUs.
+- Intra-node comms is pretty fast.
+- Inter-node comms is relatively slow.
+- Scaling to, say, 512 GPUs means lot of the DP instances are sitting outside a Node. This means some of the hops are going to be Inter-node which will which drive up the latency.
+- Also, if we are gonna use 512 GPUs, we'd need 1022 hops i.e., latency grows linearly with increasing instance count. 
+
+Therefore, pure DP computes pretty fast and spends much of its time waiting for gradient sync due to network latency. This leads to a throughput drop at scale.
+
+#### Downsides of pure DP
+As you can see, DP needs the full model params loaded into the memory. 
+- A 70B param model would need 140GB just to load the params let alone inferencing/training. That's way more than 1 H100 can handle.
+- We can also see the DP's throughput drop upon scaling. 
+
+
+### Collectives
+- Allgather: gather all shards before operation
+- Allreduce sum: sum all the tensors before the operation
+- Allreduce avg: avg all the tensors before the operation
+- ReduceScatter:??
+
+All 3 use the ring mechanism.
+
+### Training
+- Main pretraining (90%+ of tokens), train at 4k–8k sequence length. End of pretraining (context extension also called mid-training) ramps sequence length up (e.g., 8k → 32k → 128k) with long-document data on the last few percent of pretraining tokens, then carry that capability into post-training.
+
+
 Questions:
 - What is this mixed precision? bp16?
