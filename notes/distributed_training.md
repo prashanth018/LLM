@@ -201,3 +201,7 @@ All 3 use the ring mechanism.
 
 ## Questions
 - What is this mixed precision? bp16?
+
+
+## Sources 
+- [Nanotron Ultra-Scale Playbook](https://huggingface.co/spaces/nanotron/ultrascale-playbook?section=profiling_gpu_compute_and_communication)
