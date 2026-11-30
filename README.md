@@ -6,11 +6,11 @@ Write-ups from building this, in [`notes/`](notes/).
 
 | Topic | What it covers |
 |---|---|
-| [Distributed Training](notes/distributed_training.md) | Training memory footprint (params, grads, optimizer states, mixed precision), activation recomputation and gradient checkpointing, HFU vs MFU, data parallelism (overlapped and bucketed AllReduce, gradient accumulation), ring AllReduce, why DP throughput drops at scale, ZeRO-1/2/3 (FSDP), and collectives. |
+| [Distributed Training Personal Survey](notes/distributed_training.md) | Training memory footprint (params, grads, optimizer states, mixed precision), activation recomputation and gradient checkpointing, HFU vs MFU, data parallelism (overlapped and bucketed AllReduce, gradient accumulation), ring AllReduce, why DP throughput drops at scale, ZeRO-1/2/3 (FSDP), and collectives. |
 | [KV Cache](notes/kv_cache.md) | Worked example of KV Cache in use and proof, prefill vs decode, GPU efficiency, the memory bottleneck (GPT-3 per-request cost) and ways to shrink it. |
-| [Attention: misconceptions](notes/attention.md) | Q/K/V projection happens *before* the split into heads (the modeling reason and the hardware reason), why the output projection mixes heads, and which triangle the causal mask zeroes out. |
 | [PEFT](notes/PEFT.md) | LoRA, LoRA-FA, VeRA, Delta-LoRA, LoRA+, plus follow-ups: why not factor every matrix, what the FFN actually does, how LoRA relates to distillation. |
 | [Knowledge Distillation](notes/distillation.md) | Soft labels, temperature, other open questions about forward vs backward KL. |
+| [Attention](notes/attention.md) | Q/K/V projection happens *before* the split into heads (the modeling reason and the hardware reason), why the output projection mixes heads, and which triangle the causal mask zeroes out. |
 
 ## Files
 - `tokenizer.py` — Simple tokenizer implementation
@@ -45,13 +45,6 @@ Write-ups from building this, in [`notes/`](notes/).
 
 ## Dataset
 - For preference reward model training, using https://huggingface.co/datasets/Anthropic/hh-rlhf
-
-
-## TODO
-- [ ] Time per-token latency across a 100-token generation and watch it climb — every step re-attends over the full prefix from scratch. That curve is the motivation for a KV cache.
-- [ ] Add a LoRA adapter.
-- [ ] Answer the open KL questions in [`notes/distillation.md`](notes/distillation.md) — forward vs backward KL, and why distillation and RLHF pick opposite directions.
-- [ ] Implement [nanochat](https://github.com/karpathy/nanochat) from scratch. Should teach a BPE tokenizer, a modern transformer (RoPE, Muon), pretrain → midtrain → SFT → GRPO with tool use, an eval harness, and a KV-cached inference engine — but not LoRA, not reward models, and nothing past a basic KV cache on the serving side.
 
 ## Requirements
 - Python 3.x
