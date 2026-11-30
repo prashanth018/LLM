@@ -1,7 +1,5 @@
 # Distributed Training
 
-Source: [Nanotron Ultra-Scale Playbook](https://huggingface.co/spaces/nanotron/ultrascale-playbook?section=profiling_gpu_compute_and_communication)
-
 - It's easier to talk about an LLM input as a volume of tokens per batch i.e., `b * seq`. Usual size is 4-60 million tokens per batch.
 - DeepSeek was trained with a batch size of ~60M tokens for 14 trillion tokens.
 - Memory is used for model weights, model gradients, optimizer states, activations that are needed to compute the gradients.
@@ -175,7 +173,19 @@ Idea is to shard the model params as well. FSDP is similar to ZeRO-2 in every ot
 - At scale, we see similar latency issues in FSDP as that of DP. ***As a rule of thumb, DP shouldn’t exceed 512***.
 - The final memory footprint per GPU = `(16 * numel) / N_d`. Where `N_d` is the total number of instances. So theoritically, we can drive down memory usage indefinitely at the cost of throughput.
 
+### Why do we need an AllGather in the backward pass?
+We need 2 kinds of gradients:
+- One updates the weights of the layer itself.
+- The other updates the inputs to the current layer that backprops to the previous layer. 
+
+![alt text](<Screenshot 2026-11-29 at 2.14.20 AM.png>)
+
+Outcome of equation 1 is ReduceScattered; Separately, equation 2 needs the weight matrix. We need the AllGather to compute the gradients of the layer input params.
+
 ***Now, what if the layer activations are too large to fit on a GPU? (for example, a 300B model with higher batch size and longer sequence length).***
+
+## Tensor parallelism
+
 
 ## Collectives
 - AllGather: Gather all shards before operation
