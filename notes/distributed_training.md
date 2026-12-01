@@ -199,9 +199,18 @@ All 3 use the ring mechanism.
 ## Training
 - Main pretraining (90%+ of tokens), train at 4k–8k sequence length. End of pretraining (context extension also called mid-training) ramps sequence length up (e.g., 8k → 32k → 128k) with long-document data on the last few percent of pretraining tokens, then carry that capability into post-training.
 
+## Glossary
+- ***Bubbles:*** A bubble is the empty gap on a GPU profiler timeline where GPUs sit idle waiting on another stage or rank to finish. 
+    - For example, in Synchronous RL, Trainer GPUs sit idle waiting for the entire rollout batch to finish generating and scoring before they can run a gradient step and rollout GPUs sit idle while the trainer updates weights.
+    - Even when we separate trainer GPUs and rollout GPUs so they run concurrently, bubbles still creep in if the trainer consumes trajectories faster than rollout workers produce them (buffer starvation), or if rollout engines stall during a blocking weight-sync barrier from the trainers.
+- ***Stragglers:*** Stragglers is simply the slowest worker or slowest sample in a batch holding up a synchronization barrier. In LLM RL (especially reasoning/CoT training), stragglers are overwhelmingly caused by extreme sequence-length variance and slow verifiers.
+    - Example: Say a rollout batch generates 1,000 completions across your cluster. 995 finish in 500 to 2,000 tokens, while 5 "straggler" prompts ramble on for 16,000+ tokens or stall waiting on a slow code-execution sandbox. Because autoregressive decoding is sequential, the GPUs handling those 5 long rollouts keep grinding away while the GPUs that already finished their short sequences sit underutilized.
+
+
 ## Questions
 - What is this mixed precision? bp16?
 
 
 ## Sources 
 - [Nanotron Ultra-Scale Playbook](https://huggingface.co/spaces/nanotron/ultrascale-playbook?section=profiling_gpu_compute_and_communication)
+- [Async RL Training](https://huggingface.co/blog/async-rl-training-landscape)
